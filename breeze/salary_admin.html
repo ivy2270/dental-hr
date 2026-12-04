@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <title>助理薪資結算系統 - 主管端</title>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js"></script>
     <script src="config.js"></script>
     <style>
         :root { --primary: #007bff; --success: #28a745; --danger: #dc3545; --warning: #ffc107; --light: #f8f9fa; --border: #dee2e6; --purple: #673ab7; --info: #3498db; }
@@ -69,6 +70,7 @@
             月份 <input type="month" id="yearMonth" value="2026-02">
             助理 <select id="empSelector"><option value="">載入中...</option></select>
             <button onclick="fetchPreview()" id="btnFetch">產生報表</button>
+            <button onclick="exportMonthExcel()" id="btnExport" style="background:#217346;">📥 匯出本月 Excel</button>
         </div>
     </div>
 
@@ -882,6 +884,162 @@ async function takeScreenshot() {
     }
 }
 
+
+// ══════════════════════════════════════════════════════════
+// 匯出整月出勤明細 Excel（每位在職員工一張工作表）
+// 資料來源：逐人呼叫既有的 getSalaryPreview，不另寫計算邏輯
+// 注意：匯出的是「已儲存」的遲到/加班調整值；畫面上尚未儲存的修改不會包含
+// ══════════════════════════════════════════════════════════
+async function exportMonthExcel() {
+    const ym = document.getElementById('yearMonth').value;
+    if (!ym) return alert("請先選擇月份");
+    if (!allEmps.length) return alert("員工清單尚未載入，請稍後再試");
+    if (typeof ExcelJS === 'undefined') return alert("Excel 匯出元件載入失敗，請重新整理頁面");
+    if (!confirm(`將匯出 ${ym} 全部在職員工的出勤明細。\n需逐人查詢，可能需要 1～2 分鐘。\n（僅包含已儲存的遲到/加班調整）\n\n是否繼續？`)) return;
+
+    const loading = document.getElementById('loading');
+    const msg = document.getElementById('loadingMsg');
+    loading.style.display = 'flex';
+    const results = [];
+    const failed = [];
+
+    try {
+        // 1. 逐人取得資料
+        for (let i = 0; i < allEmps.length; i++) {
+            const emp = allEmps[i];
+            msg.innerText = `正在讀取 ${i + 1}/${allEmps.length}：${emp.name}`;
+            try {
+                const r = await fetch(GAS_URL, { method: 'POST', body: JSON.stringify({ action: "getSalaryPreview", yearMonth: ym, empId: emp.id }) });
+                const res = await r.json();
+                if (res.status === "success" && res.data && res.data[0]) {
+                    // 當月完全沒有資料的人不匯出
+                    if (res.data[0].details && res.data[0].details.length) results.push({ emp, data: res.data[0] });
+                } else {
+                    failed.push(`${emp.name}（${res.message || "回傳異常"}）`);
+                }
+            } catch (e) {
+                failed.push(`${emp.name}（連線錯誤）`);
+            }
+        }
+
+        if (!results.length) {
+            loading.style.display = 'none';
+            return alert(`${ym} 沒有任何員工的出勤資料可匯出` + (failed.length ? `\n\n讀取失敗：\n${failed.join('\n')}` : ''));
+        }
+
+        // 2. 產生工作簿
+        msg.innerText = "正在產生 Excel 檔案...";
+        const wb = new ExcelJS.Workbook();
+        wb.creator = currentUser ? currentUser.name : '';
+        const usedNames = new Set();
+        const dayNames = ['日', '一', '二', '三', '四', '五', '六'];
+        const FONT = { name: 'Microsoft JhengHei', size: 11 };
+        const fill = argb => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } });
+        const thin = { style: 'thin', color: { argb: 'FFBBBBBB' } };
+        const border = { top: thin, left: thin, bottom: thin, right: thin };
+        const C = { red: 'FFF8D7DA', yellow: 'FFFFF3CD', gray: 'FFE9ECEF', alt: 'FFEEF2F7', head: 'FF343A40', label: 'FFF1F3F5' };
+
+        results.forEach(({ emp, data }) => {
+            // 分頁名稱：姓名_員編（避免同名），去除 Excel 不允許的字元、限 31 字
+            let baseName = `${emp.name}_${emp.id}`.replace(/[\\\/\?\*\[\]:]/g, '').substring(0, 31);
+            let sheetName = baseName, k = 2;
+            while (usedNames.has(sheetName.toLowerCase())) sheetName = baseName.substring(0, 28) + '_' + (k++);
+            usedNames.add(sheetName.toLowerCase());
+
+            const ws = wb.addWorksheet(sheetName);
+            ws.columns = [{ width: 14 }, { width: 8 }, { width: 16 }, { width: 12 }, { width: 14 }, { width: 12 }, { width: 12 }, { width: 16 }, { width: 24 }];
+
+            // 標題
+            ws.mergeCells('A1:I1');
+            const t = ws.getCell('A1');
+            t.value = `${ym} 出勤明細　${emp.name}（${emp.id}）`;
+            t.font = { ...FONT, size: 14, bold: true };
+            t.alignment = { vertical: 'middle' };
+            ws.getRow(1).height = 26;
+
+            // 月彙總
+            const bs = data.bonusStats || {};
+            const leaveTxt = Object.entries(data.leaveSummary || {}).map(([kk, v]) => `${kk} ${v}診`).join('、') || '無';
+            const setPair = (labelCell, valCell, label, val) => {
+                const l = ws.getCell(labelCell), v = ws.getCell(valCell);
+                l.value = label; l.font = { ...FONT, bold: true }; l.fill = fill(C.label);
+                v.value = val;   v.font = FONT;
+                l.border = border; v.border = border;
+                l.alignment = v.alignment = { horizontal: 'center', vertical: 'middle' };
+            };
+            setPair('A2', 'B2', '員工類型', data.empType || '-');
+            setPair('C2', 'D2', '應出勤診數', bs.requiredShifts ?? '-');
+            setPair('E2', 'F2', '實際出勤診數', bs.actualAttendShifts ?? '-');
+            setPair('A3', 'B3', '總遲到(分)', Number(data.monthTotalLate) || 0);
+            setPair('C3', 'D3', '總加班(分)', Number(data.monthTotalOT) || 0);
+            setPair('E3', 'F3', '請假統計', leaveTxt);
+            ws.mergeCells('F3:I3');
+            ws.getCell('F3').alignment = { horizontal: 'left', vertical: 'middle' };
+
+            // 明細表頭（第 5 列）
+            const headRow = ws.getRow(5);
+            ['日期', '診次', '應出勤時間', '實際上班', '實際下班', '遲到(分)', '加班(分)', '狀態', '備註'].forEach((h, i) => {
+                const c = headRow.getCell(i + 1);
+                c.value = h;
+                c.font = { ...FONT, bold: true, color: { argb: 'FFFFFFFF' } };
+                c.fill = fill(C.head);
+                c.border = border;
+                c.alignment = { horizontal: 'center', vertical: 'middle' };
+            });
+            ws.views = [{ state: 'frozen', ySplit: 5 }];
+
+            // 明細資料
+            const dateList = [...new Set(data.details.map(r => r.date))];
+            data.details.forEach(row => {
+                const [, m, d] = row.date.split('-');
+                const wd = dayNames[new Date(row.date).getUTCDay()];
+                let st = row.status;
+                // 整診完全沒打卡時，後端只標「缺上班卡」，匯出時改顯示為「缺上下班卡」（僅顯示，不影響計算）
+                if (st === '缺上班卡' && row.actualOut === '---') st = '缺上下班卡';
+                const isUnscheduled = row.status === '無排班打卡';
+                const stdTxt = (row.stdIn && row.stdOut) ? `${row.stdIn}~${row.stdOut}` : '—';
+                const memo = row.historyMemo || (isUnscheduled ? '請確認班表' : '');
+
+                const xr = ws.addRow([`${Number(m)}/${Number(d)}（${wd}）`, row.shift, stdTxt, row.actualIn, row.actualOut,
+                    Number(row.late) || 0, Number(row.ot) || 0, st, memo]);
+
+                let bg;
+                if (st.includes('缺') || isUnscheduled) bg = C.red;
+                else if (st.includes('請假')) bg = C.gray;
+                else if (st.includes('遲到') || st.includes('早退')) bg = C.yellow;
+                else bg = (dateList.indexOf(row.date) % 2 === 1) ? C.alt : null;
+
+                xr.eachCell({ includeEmpty: true }, (c, col) => {
+                    c.font = FONT;
+                    c.border = border;
+                    c.alignment = { horizontal: col === 9 ? 'left' : 'center', vertical: 'middle' };
+                    if (bg) c.fill = fill(bg);
+                });
+            });
+        });
+
+        // 3. 下載
+        const buf = await wb.xlsx.writeBuffer();
+        const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `出勤明細_${ym}.xlsx`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+        loading.style.display = 'none';
+        alert(`✅ 已匯出 ${results.length} 位員工的出勤明細` + (failed.length ? `\n\n⚠️ 以下員工讀取失敗，未包含在檔案中：\n${failed.join('\n')}` : ''));
+    } catch (e) {
+        console.error("Export Error:", e);
+        alert("❌ 匯出失敗：" + e.message);
+    } finally {
+        loading.style.display = 'none';
+        msg.innerText = "";
+    }
+}
 
 async function saveSalaryFinal() {
     const empId = document.getElementById('empSelector').value;
