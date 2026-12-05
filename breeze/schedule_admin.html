@@ -6,6 +6,7 @@
     <title>牙醫診所週排班系統 - 專業管理版</title>
     <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
 	<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+	<script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js"></script>
     <script src="config.js"></script>
 <style>
     :root { 
@@ -322,6 +323,7 @@
 		<button onclick="showImageOptions()" class="btn-main" style="background: #fd7e14; margin-bottom: 8px;">
     產生班表圖卡
 </button>
+		<button onclick="exportMonthScheduleExcel()" class="btn-main" style="background:#217346; margin-bottom: 8px;">📥 匯出本月班表 Excel</button>
 		<button onclick="window.location.href='index.html'" class="btn-main" style="background:#6c757d;">⬅ 返回系統選單</button>
     </div>
 </div>
@@ -618,7 +620,7 @@ function getStaffColor(empId) {
             staffLeaves: cache.staffLeaves,
             drLeaves: cache.drLeaves,
             holidays: cache.holidays,
-            drNotes: {}
+            drNotes: weekInfo.drNotes || {}
         };
     }
 
@@ -1246,6 +1248,307 @@ function handleDayHeaderClick(columnEl) {
 	
 	
 	// 顯示選擇視窗
+// ══════════════════════════════════════════════════════════
+// 匯出整月班表 Excel（版面比照診所現行 Excel：每週一張工作表）
+// 資料來源：monthCache（已發佈的資料）。休診、醫師請假、助理請假的判斷
+// 直接沿用畫面現有的函式（getHolidayByDate / checkDrLeave 等），確保與圖卡一致。
+// 注意：只包含「已發佈」的班表；跨月週中不屬於本月的日期留白（與現行 Excel 做法相同）。
+// ══════════════════════════════════════════════════════════
+async function exportMonthScheduleExcel() {
+    if (typeof ExcelJS === 'undefined') return alert("Excel 匯出元件載入失敗，請重新整理頁面");
+    if (!monthCache || !monthCache.data) return alert("班表資料尚未載入完成，請稍後再試");
+    if (isDirty && !confirm("目前有尚未發佈的修改。\n匯出內容只包含「已發佈」的班表，未發佈的修改不會出現。\n\n是否繼續？")) return;
+
+    showLoading(true);
+    try {
+        const wb = buildMonthScheduleWorkbook();
+        const buf = await wb.xlsx.writeBuffer();
+        const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `診所班表_${monthCache.data.targetMonth}.xlsx`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+        console.error("Export Schedule Error:", e);
+        alert("❌ 匯出失敗：" + e.message);
+    } finally {
+        showLoading(false);
+    }
+}
+
+function buildMonthScheduleWorkbook() {
+    const cache = monthCache.data;
+    const targetMonth = cache.targetMonth;
+    const wb = new ExcelJS.Workbook();
+    wb.creator = (typeof currentUser !== 'undefined' && currentUser) ? currentUser.name : '';
+
+    const SHIFTS = ["早", "午", "晚"];
+    const WEEKDAYS = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+    const NUM = ['一', '二', '三', '四', '五', '六', '七'];
+    const MIN_ROWS = 5; // 每個診次至少保留的編號列數（與現行 Excel 一致）
+    const FONT = { name: '新細明體', size: 12, bold: true };
+    const thin = { style: 'thin', color: { argb: 'FF000000' } };
+    const BORDER = { top: thin, left: thin, bottom: thin, right: thin };
+    const fill = argb => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } });
+    const med = { style: 'medium', color: { argb: 'FF000000' } };
+    const PINK = 'FFFF99CC', CYAN = 'FFCCFFFF', GOLD = 'FFFFCC00', DATEBG = 'FFFFFFCC';   // 醫師欄 / 助理欄 / 櫃檯列 / 日期底色（同現行 Excel）
+    const GRAY = 'FFE7E6E6', RED = 'FFC00000', ORANGE = 'FFFD7E14';
+    const norm = v => (v === null || v === undefined || v === 'null') ? '' : String(v);
+    const utcDate = s => { const [y, m, d] = s.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d)); };
+    const isCounter = s => s.isPublic && s.pos === '櫃檯';
+
+    // 員工分組（右側「本周已排時數」表用）：在職助理依正職 / 兼職分欄
+    const eh = cache.employees[0] || [];
+    const colOf = (name, fallback) => { const i = eh.indexOf(name); return i >= 0 ? i : fallback; };
+    const iRole = colOf('Role', 2), iStatus = colOf('Status', 10), iType = colOf('Emp_Type', 11);
+    const activeStaff = cache.employees.slice(1).filter(e => e[0] && e[iRole] === '助理' && e[iStatus] === '在職');
+    const fullTime = [...new Set(activeStaff.filter(e => e[iType] === '正職').map(e => e[1]))];
+    const partTime = [...new Set(activeStaff.filter(e => e[iType] !== '正職').map(e => e[1]))];
+
+    const savedAppData = appData;
+    try {
+        cache.weeksData.forEach((wk, wi) => {
+            appData = buildWeekAppData(wk.monday);   // 讓既有的判斷函式讀到「這一週」的資料
+            const dates = appData.weekDates.map(formatDate);
+            const empMap = {};
+            appData.employees.forEach(e => empMap[e[0]] = e[1]);
+            const hasSaved = appData.liveSchedule.length > 1 && appData.liveSchedule.slice(1).some(r => dates.includes(formatDate(r[0])) && r[2] !== "");
+
+            // ── 1. 組出每天、每診次的格子（邏輯同 renderSlots + fillExistingData）──
+            const buildSlots = (day, shift, dateStr) => {
+                const slots = [];
+                appData.template.slice(1).filter(t => t[1] == day && t[2] == shift).forEach(t => {
+                    const isPublic = t[3] !== "醫師連動";
+                    const leaveReason = checkDrLeave(t[4], dateStr, shift[0]);
+                    const staff = [];
+                    if (t[6] && !leaveReason && !hasSaved) staff.push(empMap[t[6]] || t[6]);
+                    slots.push({ dr: norm(t[4]), pos: norm(t[5]), isPublic, leave: (!isPublic && leaveReason !== null) ? leaveReason : null, staff, extra: false });
+                });
+                appData.liveSchedule.slice(1).forEach(row => {
+                    if (formatDate(row[0]) !== dateStr || row[1] !== shift) return;
+                    const pos = norm(row[3]), dr = norm(row[4]);
+                    let slot = slots.find(s => s.pos === pos && s.dr === dr);
+                    if (!slot) { slot = { dr, pos, isPublic: false, leave: null, staff: [], extra: true }; slots.push(slot); }
+                    if (row[2]) slot.staff.push(empMap[row[2]] || row[2]);
+                });
+                slots.forEach(s => {
+                    const key = `${dateStr}_${shift}_${s.isPublic ? s.pos : s.dr}`;
+                    s.note = (!s.isPublic && appData.drNotes && appData.drNotes[key]) ? appData.drNotes[key] : '';
+                });
+                return slots;
+            };
+
+            const days = dates.map((dateStr, i) => {
+                const inMonth = ((wk.datemonthMap || {})[dateStr] || dateStr.substring(0, 7)) === targetMonth;
+                const holiday = getHolidayByDate(dateStr);
+                const closed = isHolidayClosed(holiday);
+                const day = { dateStr, inMonth, closed: inMonth && closed, holidayName: getHolidayName(holiday), shifts: {}, leaves: [] };
+                if (inMonth && !closed) {
+                    SHIFTS.forEach(sh => day.shifts[sh] = buildSlots(i + 1, sh, dateStr));
+                }
+                if (inMonth) {
+                    day.leaves = (appData.staffLeaves || []).slice(1)
+                        .filter(l => formatDate(l[2]) === dateStr)
+                        .map(l => `${l[1]}(${l[3]}:${l[4]})`);
+                }
+                return day;
+            });
+
+            // ── 2. 工作表框架 ──
+            const ws = wb.addWorksheet(`第${NUM[wi] || (wi + 1)}週`);
+            ws.properties.defaultRowHeight = 19.35;
+            ws.pageSetup = { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 1 };
+            const widths = [3.9, 4.4];
+            for (let d = 0; d < 6; d++) widths.push(11, 7.5, 7.5);
+            widths.push(2.1, 9, 6, 9, 6);   // U 空欄、V~Y 已排時數表
+            ws.columns = widths.map(w => ({ width: w }));
+
+            const style = (cell, o = {}) => {
+                cell.font = { ...FONT, ...(o.font || {}) };
+                cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true, ...(o.alignment || {}) };
+                if (o.border !== false) cell.border = BORDER;
+                if (o.fill) cell.fill = fill(o.fill);
+            };
+            const colOfDay = d => 3 + d * 3;   // 該天「醫師/崗位」欄；+1 助理，+2 助理2
+
+            // 第 1 列：標題與本週日期範圍
+            ws.mergeCells(1, 1, 1, 8);
+            ws.getCell(1, 1).value = '醫師助理表';
+            style(ws.getCell(1, 1));
+            ws.mergeCells(1, 9, 1, 10);
+            ws.getCell(1, 9).value = utcDate(dates[0]);
+            ws.getCell(1, 11).value = '~';
+            ws.mergeCells(1, 12, 1, 13);
+            ws.getCell(1, 12).value = utcDate(dates[5]);
+            [9, 12].forEach(c => { ws.getCell(1, c).numFmt = 'yyyy/m/d'; style(ws.getCell(1, c), { border: false, fill: DATEBG }); ws.getCell(1, c + 1).fill = fill(DATEBG); });
+            style(ws.getCell(1, 11), { border: false });
+
+            // 第 2 列：日期與星期
+            ws.mergeCells(2, 1, 2, 2);
+            ws.getCell(2, 1).value = '診間';
+            style(ws.getCell(2, 1));
+            days.forEach((day, d) => {
+                const c = colOfDay(d);
+                const dc = ws.getCell(2, c);
+                dc.value = utcDate(day.dateStr);
+                dc.numFmt = 'm"月"d"日";@';
+                style(dc);
+                ws.mergeCells(2, c + 1, 2, c + 2);
+                ws.getCell(2, c + 1).value = WEEKDAYS[d];
+                style(ws.getCell(2, c + 1));
+                ws.getCell(2, c + 2).border = BORDER;
+            });
+
+            // ── 3. 三個診次區塊 ──
+            let r = 3;
+            const counts = {};            // 名字 → 本週已排診次（右側表公式的預先計算值）
+            const bump = n => { counts[n] = (counts[n] || 0) + 1; };
+            const gridStart = r;
+            SHIFTS.forEach(sh => {
+                const perDay = days.map(day => day.shifts[sh] || []);
+                const numbered = perDay.map(list => list.filter(s => !isCounter(s)));
+                const counters = perDay.map(list => list.filter(isCounter));
+                const n = Math.max(MIN_ROWS, ...numbered.map(l => l.length));
+                const blockStart = r, blockEnd = r + n;   // 最後一列為櫃檯
+
+                // 左側標籤
+                ws.mergeCells(blockStart, 1, blockEnd, 1);
+                ws.getCell(blockStart, 1).value = sh;
+                style(ws.getCell(blockStart, 1));
+                ws.getCell(blockStart, 1).border = { top: med, left: med, bottom: med, right: med };
+                for (let i = 0; i <= n; i++) {
+                    const bc = ws.getCell(blockStart + i, 2);
+                    if (i < n) bc.value = i + 1;
+                    style(bc, i === n ? { font: { size: 10 }, fill: GOLD } : {});
+                    bc.border = { top: i === 0 ? med : thin, left: med, bottom: i === n ? med : thin, right: thin };
+                }
+                ws.getCell(blockEnd, 2).value = '櫃檯';
+
+                // 每天的內容
+                days.forEach((day, d) => {
+                    const c = colOfDay(d);
+                    for (let rr = blockStart; rr <= blockEnd; rr++) for (let k = 0; k < 3; k++) {
+                        const cell = ws.getCell(rr, c + k);
+                        style(cell, { fill: rr === blockEnd ? GOLD : (k === 0 ? PINK : CYAN) });
+                        cell.border = {
+                            top: rr === blockStart ? med : thin, bottom: rr === blockEnd ? med : thin,
+                            left: k === 0 ? med : thin, right: (d === 5 && k === 2) ? med : thin
+                        };
+                    }
+                    if (!day.inMonth || day.closed) return;   // 本月以外留白；休診稍後整天合併
+
+                    numbered[d].forEach((s, i) => {
+                        const row = blockStart + i;
+                        const label = s.isPublic ? s.pos : (s.dr || s.pos);
+                        const dcell = ws.getCell(row, c);
+                        // 醫師請假原因、醫師備註：放在名字下方第二行，只讓該列加高
+                        const sub = [];
+                        if (s.leave !== null) sub.push({ text: `（${s.leave}）`, font: { ...FONT, size: 10, color: { argb: RED } } });
+                        if (s.note) sub.push({ text: `▸${s.note}`, font: { ...FONT, size: 10, color: { argb: ORANGE } } });
+                        if (sub.length) {
+                            dcell.value = { richText: [{ text: label + '\n', font: { ...FONT } }, ...sub] };
+                            dcell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+                            const subLen = sub.reduce((a, t) => a + [...t.text].reduce((b, ch) => b + (ch.charCodeAt(0) > 255 ? 1 : 0.55), 0), 0);
+                            const need = 19.35 + 13 * Math.max(1, Math.ceil(subLen / 6));
+                            const rowObj = ws.getRow(row);
+                            if (!rowObj.height || rowObj.height < need) rowObj.height = need;
+                        } else {
+                            dcell.value = label;
+                            dcell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: false, shrinkToFit: true };
+                        }
+                        const [a1, a2, ...rest] = s.staff;
+                        if (a1) ws.getCell(row, c + 1).value = a1;
+                        if (a2) ws.getCell(row, c + 2).value = [a2, ...rest].join('、');
+                        s.staff.forEach(bump);
+                    });
+
+                    // 櫃檯列：所有櫃檯崗位的人並排
+                    const cnt = [].concat(...counters[d].map(s => s.staff));
+                    if (cnt[0]) ws.getCell(blockEnd, c + 1).value = cnt[0];
+                    if (cnt[1]) ws.getCell(blockEnd, c + 2).value = cnt.slice(1).join('、');
+                    cnt.forEach(bump);
+                });
+                r = blockEnd + 1;
+            });
+            const gridEnd = r - 1;
+
+            // 休診日：整天合併
+            days.forEach((day, d) => {
+                if (!day.closed) return;
+                const c = colOfDay(d);
+                ws.mergeCells(gridStart, c, gridEnd, c + 2);
+                const cell = ws.getCell(gridStart, c);
+                cell.value = '休診' + (day.holidayName ? `\n${day.holidayName}` : '');
+                style(cell, { fill: GRAY, font: { color: { argb: 'FF7F7F7F' } } });
+            });
+
+            // ── 4. 請假 / 加班 / 備註列 ──
+            const leaveRow = r++;
+            ws.getCell(leaveRow, 1).value = '請假';
+            style(ws.getCell(leaveRow, 1), { border: false, alignment: { horizontal: 'left', wrapText: false } });
+            let maxLines = 1;
+            days.forEach((day, d) => {
+                const c = colOfDay(d);
+                ws.mergeCells(leaveRow, c, leaveRow, c + 2);
+                const cell = ws.getCell(leaveRow, c);
+                cell.value = day.leaves.join('\n');
+                style(cell, { border: false, font: { size: 10, bold: false } });
+                cell.alignment = { horizontal: 'center', vertical: 'top', wrapText: true };
+                maxLines = Math.max(maxLines, day.leaves.length);
+            });
+            ws.getRow(leaveRow).height = Math.max(19.35, maxLines * 15);
+
+            const otRow = r++;
+            ws.getCell(otRow, 1).value = '加班';
+            style(ws.getCell(otRow, 1), { border: false, alignment: { horizontal: 'left', wrapText: false } });
+
+            if (appData.weekNote) {
+                const noteRow = r++;
+                ws.mergeCells(noteRow, 1, noteRow, 20);
+                const nc = ws.getCell(noteRow, 1);
+                nc.value = '備註：' + appData.weekNote;
+                style(nc, { border: false });
+                nc.alignment = { horizontal: 'left', vertical: 'top', wrapText: true };
+                ws.getRow(noteRow).height = Math.max(19.35, String(appData.weekNote).split('\n').length * 16);
+            }
+
+            // ── 5. 右側：本周已排時數（COUNTIF 公式，手動改格子內容會自動更新）──
+            ws.mergeCells(2, 22, 2, 25);
+            ws.getCell(2, 22).value = '本周已排時數';
+            style(ws.getCell(2, 22));
+            ws.mergeCells(3, 22, 3, 23); ws.getCell(3, 22).value = '正職'; style(ws.getCell(3, 22));
+            ws.mergeCells(3, 24, 3, 25); ws.getCell(3, 24).value = '兼職'; style(ws.getCell(3, 24));
+            const listed = new Set([...fullTime, ...partTime]);
+            const others = Object.keys(counts).filter(n => !listed.has(n));
+            const writeList = (names, nameCol, startRow) => {
+                names.forEach((name, i) => {
+                    const row = startRow + i;
+                    const nc = ws.getCell(row, nameCol), vc = ws.getCell(row, nameCol + 1);
+                    nc.value = name; style(nc);
+                    vc.value = { formula: `COUNTIF($B$${gridStart}:$T$${gridEnd},${nc.address})`, result: counts[name] || 0 };
+                    style(vc);
+                });
+            };
+            writeList(fullTime, 22, 4);
+            writeList(partTime, 24, 4);
+            if (others.length) {
+                const startRow = 4 + Math.max(fullTime.length, partTime.length) + 1;
+                ws.mergeCells(startRow, 22, startRow, 25);
+                ws.getCell(startRow, 22).value = '其他（不在上列名單）';
+                style(ws.getCell(startRow, 22), { font: { size: 10 } });
+                writeList(others, 22, startRow + 1);
+            }
+        });
+    } finally {
+        appData = savedAppData;
+    }
+    return wb;
+}
+
 function showImageOptions() {
     document.getElementById('printOptionModal').style.display = 'flex';
 }
